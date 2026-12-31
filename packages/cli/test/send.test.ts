@@ -78,10 +78,15 @@ function runningDeps(port: number, clientFactory?: StatusDeps["clientFactory"]):
   };
 }
 
-/** Runs a send's waits at once; answers how long it asked to wait. */
+/** Runs the input-line watch's own waits (200 ms each) at once; answers how long they add up to. Every other timer is real. */
 function waitsAtOnce(): () => number {
   let asked = 0;
-  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => { asked += ms; queueMicrotask(fn); return 0; }) as unknown as typeof setTimeout);
+  const real = globalThis.setTimeout;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => {
+    if (ms !== 200) return real(fn, ms);
+    asked += ms;
+    return real(fn, 0);
+  }) as unknown as typeof setTimeout);
   onTestFinished(() => spy.mockRestore());
   return () => asked;
 }
