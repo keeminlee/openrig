@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach, onTestFinished } from "vitest";
 import http from "node:http";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -76,6 +76,14 @@ function runningDeps(port: number, clientFactory?: StatusDeps["clientFactory"]):
     },
     clientFactory: clientFactory ?? ((baseUrl) => new DaemonClient(baseUrl)),
   };
+}
+
+/** Runs a send's waits at once; answers how long it asked to wait. */
+function waitsAtOnce(): () => number {
+  let asked = 0;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => { asked += ms; queueMicrotask(fn); return 0; }) as unknown as typeof setTimeout);
+  onTestFinished(() => spy.mockRestore());
+  return () => asked;
 }
 
 describe("Send CLI", () => {
@@ -367,6 +375,7 @@ describe("Send CLI", () => {
     [{ reason: "submit_failed", error: "older daemon" }, "submit-unconfirmed"],
     [{ reason: "staged_mismatch", sent: false, inputPhase: "not_reached", error: "changed" }, "submit-refused"],
   ] as const)("classifies guarded Enter failure %j as %s", async (failure, remedy) => {
+    waitsAtOnce();
     let captures = 0;
     const client = {
       post: async (path: string, body: Record<string, unknown>) => {
@@ -386,6 +395,7 @@ describe("Send CLI", () => {
   });
 
   it("does not claim the earlier staged text is still unconsumed after a refused Enter", async () => {
+    waitsAtOnce();
     let captures = 0;
     const client = {
       post: async (path: string, body: Record<string, unknown>) => {
@@ -405,6 +415,7 @@ describe("Send CLI", () => {
   });
 
   it("reports a fan-out refusal as unconfirmed alongside a successful recipient", async () => {
+    waitsAtOnce();
     let submits = 0;
     const client = {
       post: async (path: string, body: Record<string, unknown>) => {
@@ -475,6 +486,7 @@ describe("Send CLI", () => {
     /** `looks`: what each capture shows in turn; the last one stays. */
     async function verifiedSend(text: string, looks: string[], args: string[] = [], refusal: { status: number; data: Record<string, unknown> } = mismatch) {
       let captures = 0, submits = 0, texts = 0;
+      const waited = waitsAtOnce();
       const client = {
         post: async (path: string, body: Record<string, unknown>) => {
           if (path === "/api/transport/capture") return { status: 200, data: { content: looks[Math.min(captures++, looks.length - 1)] } };
@@ -490,7 +502,7 @@ describe("Send CLI", () => {
       expect(submits).toBe(1);
       expect(texts).toBe(1); // never typed twice
       const output = logs.join("\n");
-      return { output, exitCode, json: output.startsWith("{") ? JSON.parse(output) as Record<string, unknown> : null };
+      return { output, exitCode, waited: waited(), json: output.startsWith("{") ? JSON.parse(output) as Record<string, unknown> : null };
     }
 
     it.each([
@@ -509,9 +521,14 @@ describe("Send CLI", () => {
     });
 
     it("keeps looking while the seat is still taking it", async () => {
-      const staged = frame("claude-code-2.1.296/staged-envelope-collapsed.J.txt");
-      const r = await verifiedSend(envelope, [staged, staged, "redrawing", staged, frame("claude-code-2.1.296/after-enter-0.4s.J.txt")], ["--json"]);
+      const staged = frame("claude-code-2.1.296/staged-envelope-collapsed.J.txt"), taken = frame("claude-code-2.1.296/after-enter-0.4s.J.txt");
+      const r = await verifiedSend(envelope, [staged, staged, "redrawing", staged, taken], ["--json"]);
       expect(r.json).toMatchObject({ verified: true, outcome: "delivered", effectCheck: { state: "taken" } });
+      expect(r.waited).toBeLessThan(1_000); // no longer than it takes
+      // a slow seat: more than four seconds of the first look's text, then taken
+      const slow = await verifiedSend(envelope, [...Array(23).fill(staged), taken], ["--json"]);
+      expect(slow.waited).toBeGreaterThan(4_000);
+      expect(slow.json).toMatchObject({ verified: true, outcome: "delivered" });
     });
 
     it.each([["a collapsed paste", envelope, "staged-envelope-collapsed"], ["one line", short, "staged-short"]])("%s still standing in the input line is still reported as not consumed", async (_name, text, staged) => {
@@ -521,9 +538,12 @@ describe("Send CLI", () => {
       expect(json.exitCode).toBe(1);
       const human = await verifiedSend(text, looks);
       expect(human.output).toContain("STILL at the prompt");
+      expect(human.output).not.toMatch(/may already have been taken|does not show/); // never both at once
+      expect(human.waited).toBeGreaterThanOrEqual(4_500);
+      expect(human.waited).toBeLessThanOrEqual(5_500);
       expect(human.output).toContain("rig capture seat-a@rig");
       expect(human.exitCode).toBe(1);
-    }, 15_000);
+    });
 
     it.each([["a permission prompt", "Do you want to proceed?\n❯ 1. Yes\n  2. No"], ["another text", "❯ a person's own draft"], ["no prompt at all", "redrawing"]])("%s in its place can't settle it: unconfirmed, look at the seat", async (_name, pane) => {
       const r = await verifiedSend(short, [frame("claude-code-2.1.296/staged-short.J.txt"), pane]);

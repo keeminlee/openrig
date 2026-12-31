@@ -664,9 +664,10 @@ function stagedIdentityFor(payload: string, expectedStagedText: string): StagedI
   };
 }
 
-/** After a refused second Enter: how long to watch the input line for the text to be taken (about two seconds). */
-const TAKEN_LOOKS = 8;
-const TAKEN_LOOK_EVERY_MS = 250;
+/** After a refused second Enter: how long to watch the input line for the text to be taken. About five seconds, as long as the
+ *  daemon gives its own collapsed paste at startup. */
+const TAKEN_LOOKS = 25;
+const TAKEN_LOOK_EVERY_MS = 200;
 
 async function classifyDeliveryEffect(
   client: DaemonClient,
@@ -708,7 +709,7 @@ async function classifyDeliveryEffect(
       again = await detectStagedAtPrompt(client, session, identity);
     }
     if (again.state === "not-staged" && again.emptyInput) return { checked: true, state: "taken" };
-    if (again.state === "staged") return { checked: true, state: "staged", remedy: "submit-refused-still-staged", detail: (enter.data["error"] as string | undefined) ?? `HTTP ${enter.status}` };
+    if (again.state === "staged") return { checked: true, state: "staged", remedy: "submit-refused-still-staged", detail: "the daemon could not identify the text as this send's, so it pressed no key" };
   }
   if (enter.status >= 400) {
     const phase = enter.data?.["inputPhase"];
@@ -744,7 +745,7 @@ function effectHumanLines(effect: EffectCheck, session: string): string[] {
   } else if (effect.remedy === "submitted-still-staged") {
     out.push(`Remedy: one guarded Enter submitted, but the text is STILL at the prompt — not consumed; stopping here (one submit is the contract). Inspect with: rig capture ${session}`);
   } else {
-    out.push(`Remedy: the single guarded Enter was refused (${effect.detail}), and the text is STILL at the prompt; stopping here. Inspect with: rig capture ${session}`);
+    out.push(`Remedy: no second Enter (${effect.detail}), and about five seconds later the text is STILL at the prompt; stopping here. Inspect with: rig capture ${session}`);
   }
   return out;
 }
@@ -770,7 +771,8 @@ function effectSubmissionUnconfirmed(effect: EffectCheck | undefined): boolean {
  * it never counts) or the TUI's pasted-text placeholder. It proves STAGED; it
  * can never prove consumed (a redrawn pane reads absent — capture absence is
  * not evidence), so callers treat a non-staged answer as "no override", not as
- * a consumption proof.
+ * a consumption proof. One exception: text this same send saw staged, then an
+ * empty input line after a refused second Enter, reads as taken.
  */
 async function detectStagedAtPrompt(
   client: DaemonClient,

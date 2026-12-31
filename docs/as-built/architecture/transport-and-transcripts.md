@@ -331,7 +331,10 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    Enter-only retry through the daemon's `submitOnly` path
    (`session-transport.ts:1344`, which refuses with `staged_mismatch` unless the
    pane shows the expected staged text), and ends `staged-not-consumed` with
-   exit code 1 if it is still there.
+   exit code 1 if it is still there. If that Enter is refused with
+   `staged_mismatch`, the CLI watches the input line for about five seconds and
+   reports an empty line as `delivered`, a collapsed paste included, which
+   `transport.verify_input_box` alone leaves unconfirmed.
 7. Honest result with reason on failure. Reasons missing from the send
    route's status map (among them the runtime-identity refusals) are returned
    with HTTP 500 (`routes/transport.ts:118`–`140`).
