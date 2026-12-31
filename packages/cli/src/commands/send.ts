@@ -11,7 +11,7 @@ import { resolveCrossHostTarget } from "../cross-host-target.js";
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
-import { COMPOSER_PROMPT_CLASS } from "@openrig/daemon/composer-prompts";
+import { COMPOSER_EMPTY_CODEX_PLACEHOLDER_PATTERN, COMPOSER_EMPTY_PATTERN, COMPOSER_PROMPT_CLASS } from "@openrig/daemon/composer-prompts";
 import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
 
 // The reply follows the guarded paste/Enter (and optional verification), not acceptance of the request.
@@ -566,7 +566,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
           ? res.data
           : effectUnresolved(effect)
             ? { ...res.data, verified: false, outcome: effectSubmissionUnconfirmed(effect) ? "submission-unconfirmed" : "staged-not-consumed", effectCheck: effect }
-            : { ...res.data, effectCheck: effect };
+            : { ...res.data, ...takenVerdict(effect), effectCheck: effect };
         console.log(JSON.stringify(envelope));
         if (res.status >= 400) process.exitCode = res.status >= 500 ? 2 : 1;
         if (effectUnresolved(effect)) process.exitCode = 1;
@@ -608,9 +608,8 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
           // the Delivery line below carries the honest three-outcome vocabulary
           // (OPR.99.0.6.3): `Verified: no` alone collapsed a landed-but-redraw-
           // raced send into the same line as a miss.
-          const verified = res.data["verified"] as boolean | undefined;
+          const { verified, outcome } = { ...res.data, ...takenVerdict(effect) } as { verified?: boolean; outcome?: string };
           console.log(`Verified: ${verified ? "yes" : "no"}`);
-          const outcome = res.data["outcome"] as string | undefined;
           if (outcome === "delivered") {
             console.log("Delivery: delivered (message landed; render confirmed)");
           } else if (outcome === "rendered-unconfirmed") {
@@ -632,7 +631,9 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
  * recheck, then stops. Pure classification: no printing here.
  */
 type EffectCheck =
-  | { checked: true; state: "staged"; remedy: "submitted-cleared" | "submitted-still-staged" | "submit-refused" | "submit-unconfirmed"; detail?: string }
+  | { checked: true; state: "staged"; remedy: "submitted-cleared" | "submitted-still-staged" | "submit-refused" | "submit-refused-still-staged" | "submit-unconfirmed"; detail?: string }
+  /** Seen at the prompt, then gone from an empty input line with no second Enter: the send's own Enter was taken between two looks. */
+  | { checked: true; state: "taken" }
   | { checked: true; state: "no-staged-residual" }
   | { checked: false; why: string };
 
@@ -662,6 +663,10 @@ function stagedIdentityFor(payload: string, expectedStagedText: string): StagedI
     payloadHead: payload.replace(/\s+/g, "").slice(0, 24),
   };
 }
+
+/** After a refused second Enter: how long to watch the input line for the text to be taken (about two seconds). */
+const TAKEN_LOOKS = 8;
+const TAKEN_LOOK_EVERY_MS = 250;
 
 async function classifyDeliveryEffect(
   client: DaemonClient,
@@ -694,6 +699,17 @@ async function classifyDeliveryEffect(
   } catch (err) {
     return { checked: true, state: "staged", remedy: "submit-unconfirmed", detail: (err as Error).message };
   }
+  // The first look can catch the text just before the seat takes it. The daemon then refuses the second Enter, because the
+  // text is gone or because a collapsed paste can't be identified. No key was pressed, so the input line can still settle it.
+  if (enter.status >= 400 && enter.data?.["reason"] === "staged_mismatch") {
+    let again = await detectStagedAtPrompt(client, session, identity);
+    for (let look = 1; look < TAKEN_LOOKS && !(again.state === "not-staged" && again.emptyInput); look++) {
+      await new Promise((resolve) => setTimeout(resolve, TAKEN_LOOK_EVERY_MS));
+      again = await detectStagedAtPrompt(client, session, identity);
+    }
+    if (again.state === "not-staged" && again.emptyInput) return { checked: true, state: "taken" };
+    if (again.state === "staged") return { checked: true, state: "staged", remedy: "submit-refused-still-staged", detail: (enter.data["error"] as string | undefined) ?? `HTTP ${enter.status}` };
+  }
   if (enter.status >= 400) {
     const phase = enter.data?.["inputPhase"];
     const reason = enter.data?.["reason"];
@@ -715,6 +731,7 @@ function effectHumanLines(effect: EffectCheck, session: string): string[] {
     return [`Note: the pane-effect check could not run (${effect.why}); the verdict above is transport-level only.`];
   }
   if (effect.state === "no-staged-residual") return [];
+  if (effect.state === "taken") return ["Checked: the text was at the prompt, then left it with no second Enter; the input line is empty, so the seat took it."];
   if (effect.remedy === "submit-unconfirmed") return [
     `Delivery: submission unconfirmed — the text was staged before one guarded Enter attempt, but the result could not be confirmed (${effect.detail}). Inspect with: rig capture ${session}`,
   ];
@@ -726,8 +743,15 @@ function effectHumanLines(effect: EffectCheck, session: string): string[] {
     out.push("Remedy: one guarded Enter submitted — the staged text left the prompt.");
   } else if (effect.remedy === "submitted-still-staged") {
     out.push(`Remedy: one guarded Enter submitted, but the text is STILL at the prompt — not consumed; stopping here (one submit is the contract). Inspect with: rig capture ${session}`);
+  } else {
+    out.push(`Remedy: the single guarded Enter was refused (${effect.detail}), and the text is STILL at the prompt; stopping here. Inspect with: rig capture ${session}`);
   }
   return out;
+}
+
+/** Text seen at the prompt and then taken is a delivery seen on the pane, whatever the transport could confirm. */
+function takenVerdict(effect: EffectCheck | undefined): { verified?: true; outcome?: "delivered" } {
+  return effect?.checked && effect.state === "taken" ? { verified: true, outcome: "delivered" } : {};
 }
 
 /** True when a staged detection did not end consumed — a non-silent failure. */
@@ -752,7 +776,7 @@ async function detectStagedAtPrompt(
   client: DaemonClient,
   session: string,
   identity: StagedIdentity,
-): Promise<{ state: "staged" | "not-staged" } | { state: "unchecked"; why: string }> {
+): Promise<{ state: "staged" } | { state: "not-staged"; emptyInput: boolean } | { state: "unchecked"; why: string }> {
   let cap: { status: number; data: Record<string, unknown> };
   try {
     cap = await client.post<Record<string, unknown>>("/api/transport/capture", { session, lines: 50 }, { headers: terminalAuthHeaders() });
@@ -797,7 +821,8 @@ async function detectStagedAtPrompt(
       why: `a pasted-text placeholder is present in the input region (+${extra} lines) but does not match this send (${identity.expectedLines} line(s)) — unverifiable, not treated as this send; no submit issued`,
     };
   }
-  return { state: "not-staged" };
+  const inputLine = lines[lastPrompt]!.trimStart();
+  return { state: "not-staged", emptyInput: COMPOSER_EMPTY_PATTERN.test(inputLine) || COMPOSER_EMPTY_CODEX_PLACEHOLDER_PATTERN.test(inputLine) };
 }
 
 async function runCrossHostSend(
@@ -1110,7 +1135,7 @@ async function runFanOutSend(params: {
     const encodedResults = rawResults.map((r) =>
       effectUnresolved(effectBySeat.get(r.sessionName))
         ? { ...r, ok: false, verified: false, outcome: effectSubmissionUnconfirmed(effectBySeat.get(r.sessionName)) ? "submission-unconfirmed" : "staged-not-consumed", error: effectSubmissionUnconfirmed(effectBySeat.get(r.sessionName)) ? "delivery unconfirmed; inspect the recipient after the guarded submit attempt" : "staged, not consumed (pane effect); the one guarded submit did not clear it" }
-        : r
+        : { ...r, ...takenVerdict(effectBySeat.get(r.sessionName)) }
     );
     // Round-3 (r2 row 00fb3a68): the machine-readable AGGREGATE derives from
     // the classified encoded outcomes, never the raw transport counts — a

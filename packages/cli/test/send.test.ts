@@ -367,9 +367,10 @@ describe("Send CLI", () => {
     [{ reason: "submit_failed", error: "older daemon" }, "submit-unconfirmed"],
     [{ reason: "staged_mismatch", sent: false, inputPhase: "not_reached", error: "changed" }, "submit-refused"],
   ] as const)("classifies guarded Enter failure %j as %s", async (failure, remedy) => {
+    let captures = 0;
     const client = {
       post: async (path: string, body: Record<string, unknown>) => {
-        if (path === "/api/transport/capture") return { status: 200, data: { content: "❯ make test" } };
+        if (path === "/api/transport/capture") return { status: 200, data: { content: ++captures === 1 ? "❯ make test" : "❯ another text" } };
         if (body["submitOnly"]) return { status: 500, data: { ok: false, ...failure } };
         return { status: 200, data: { ok: true, sessionName: "infra-ui@term-rig", verified: true, outcome: "delivered", envelopeOmitted: true } };
       },
@@ -385,9 +386,10 @@ describe("Send CLI", () => {
   });
 
   it("does not claim the earlier staged text is still unconsumed after a refused Enter", async () => {
+    let captures = 0;
     const client = {
       post: async (path: string, body: Record<string, unknown>) => {
-        if (path === "/api/transport/capture") return { status: 200, data: { content: "❯ make test" } };
+        if (path === "/api/transport/capture") return { status: 200, data: { content: ++captures === 1 ? "❯ make test" : "❯ another text" } };
         if (body["submitOnly"]) return { status: 409, data: { ok: false, reason: "staged_mismatch", inputPhase: "not_reached", sent: false, error: "changed" } };
         return { status: 200, data: { ok: true, sessionName: "infra-ui@term-rig", verified: true, outcome: "delivered", envelopeOmitted: true } };
       },
@@ -413,7 +415,7 @@ describe("Send CLI", () => {
           ],
         } };
         if (path === "/api/transport/capture") return { status: 200, data: {
-          content: body["session"] === "seat-a@rig" ? "❯ make test" : "❯ ",
+          content: body["session"] !== "seat-a@rig" ? "❯ " : submits === 0 ? "❯ make test" : "❯ another text",
         } };
         if (body["submitOnly"]) {
           submits++;
@@ -462,6 +464,90 @@ describe("Send CLI", () => {
     expect(submits).toBe(1);
     expect(result).toMatchObject({ sent: 0, failed: 1, results: [{ ok: false, verified: false, outcome: "submission-unconfirmed" }] });
     expect(exitCode).toBe(1);
+  });
+
+  // The seat takes the message between the first look and the second Enter, so the daemon refuses that Enter. Frames are
+  // real Claude Code and Codex panes; a message of several lines is a collapsed paste, which the daemon always refuses.
+  describe("a refused second Enter, settled by the input line", () => {
+    const frame = (name: string) => fs.readFileSync(new URL(`../../daemon/test/fixtures/input-box/${name}`, import.meta.url), "utf8");
+    const envelope = frame("texts/envelope.txt").trimEnd(), short = frame("texts/short.txt").trimEnd();
+    const mismatch = { status: 409, data: { ok: false, sessionName: "seat-a@rig", reason: "staged_mismatch", error: "submitOnly refused: no staged text" } };
+    /** `looks`: what each capture shows in turn; the last one stays. */
+    async function verifiedSend(text: string, looks: string[], args: string[] = [], refusal: { status: number; data: Record<string, unknown> } = mismatch) {
+      let captures = 0, submits = 0, texts = 0;
+      const client = {
+        post: async (path: string, body: Record<string, unknown>) => {
+          if (path === "/api/transport/capture") return { status: 200, data: { content: looks[Math.min(captures++, looks.length - 1)] } };
+          if (body["submitOnly"]) { submits++; return refusal; }
+          texts++;
+          if (path === "/api/transport/broadcast") return { status: 200, data: { total: 1, sent: 1, failed: 0, results: [{ sessionName: "seat-a@rig", ok: true, verified: false, outcome: "rendered-unconfirmed" }] } };
+          return { status: 200, data: { ok: true, sent: true, sessionName: "seat-a@rig", verified: false, outcome: "rendered-unconfirmed" } };
+        },
+      } as unknown as DaemonClient;
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync(["node", "rig", "send", ...(args.includes("--to") ? [] : ["seat-a@rig"]), ...args, text, "--raw", "--verify"]);
+      });
+      expect(submits).toBe(1);
+      expect(texts).toBe(1); // never typed twice
+      const output = logs.join("\n");
+      return { output, exitCode, json: output.startsWith("{") ? JSON.parse(output) as Record<string, unknown> : null };
+    }
+
+    it.each([
+      ["Claude, a collapsed paste", envelope, "claude-code-2.1.296/staged-envelope-collapsed.J.txt", "claude-code-2.1.296/after-enter-0.4s.J.txt"],
+      ["Claude, one line", short, "claude-code-2.1.296/staged-short.J.txt", "claude-code-2.1.296/after-enter-0.4s.J.txt"],
+      ["Codex, one line", short, "codex-0.160.0/staged-short.J.txt", "codex-0.160.0/after-enter-0.4s.J.txt"],
+    ])("%s taken at once is delivered, never called not submitted", async (_name, text, staged, taken) => {
+      const json = await verifiedSend(text, [frame(staged), frame(taken)], ["--json"]);
+      expect(json.json).toMatchObject({ sent: true, verified: true, outcome: "delivered", effectCheck: { checked: true, state: "taken" } });
+      expect(json.exitCode).toBeUndefined();
+      const human = await verifiedSend(text, [frame(staged), frame(taken)]);
+      expect(human.output).toContain("Verified: yes");
+      expect(human.output).toContain("the seat took it");
+      expect(human.output).not.toMatch(/not consumed|never submitted|nothing was submitted|refused/i);
+      expect(human.exitCode).toBeUndefined();
+    });
+
+    it("keeps looking while the seat is still taking it", async () => {
+      const staged = frame("claude-code-2.1.296/staged-envelope-collapsed.J.txt");
+      const r = await verifiedSend(envelope, [staged, staged, "redrawing", staged, frame("claude-code-2.1.296/after-enter-0.4s.J.txt")], ["--json"]);
+      expect(r.json).toMatchObject({ verified: true, outcome: "delivered", effectCheck: { state: "taken" } });
+    });
+
+    it.each([["a collapsed paste", envelope, "staged-envelope-collapsed"], ["one line", short, "staged-short"]])("%s still standing in the input line is still reported as not consumed", async (_name, text, staged) => {
+      const looks = [frame(`claude-code-2.1.296/${staged}.J.txt`)];
+      const json = await verifiedSend(text, looks, ["--json"]);
+      expect(json.json).toMatchObject({ verified: false, outcome: "staged-not-consumed", effectCheck: { state: "staged", remedy: "submit-refused-still-staged" } });
+      expect(json.exitCode).toBe(1);
+      const human = await verifiedSend(text, looks);
+      expect(human.output).toContain("STILL at the prompt");
+      expect(human.output).toContain("rig capture seat-a@rig");
+      expect(human.exitCode).toBe(1);
+    }, 15_000);
+
+    it.each([["a permission prompt", "Do you want to proceed?\n❯ 1. Yes\n  2. No"], ["another text", "❯ a person's own draft"], ["no prompt at all", "redrawing"]])("%s in its place can't settle it: unconfirmed, look at the seat", async (_name, pane) => {
+      const r = await verifiedSend(short, [frame("claude-code-2.1.296/staged-short.J.txt"), pane]);
+      expect(r.output).toContain("Delivery: unconfirmed");
+      expect(r.output).toContain("rig capture seat-a@rig");
+      expect(r.output).not.toMatch(/not consumed|never submitted/i);
+      expect(r.exitCode).toBe(1);
+    });
+
+    it("a refusal for any other reason is not settled by an empty input line", async () => {
+      const r = await verifiedSend(short, [frame("claude-code-2.1.296/staged-short.J.txt"), "❯ "], ["--json"], { status: 409, data: { ok: false, sent: false, reason: "typing_guard_enabled", error: "Typing guard prevents submit-only; no Enter was sent." } });
+      expect(r.json).toMatchObject({ verified: false, outcome: "submission-unconfirmed", effectCheck: { remedy: "submit-refused" } });
+      expect(r.exitCode).toBe(1);
+    });
+
+    it("fan-out counts a taken message as delivered", async () => {
+      const looks = [frame("claude-code-2.1.296/staged-short.J.txt"), frame("claude-code-2.1.296/after-enter-0.4s.J.txt")];
+      const json = await verifiedSend(short, looks, ["--to", "seat-a@rig", "--json"]);
+      expect(json.json).toMatchObject({ sent: 1, failed: 0, results: [{ ok: true, verified: true, outcome: "delivered" }] });
+      const human = await verifiedSend(short, looks, ["--to", "seat-a@rig"]);
+      expect(human.output).toContain("seat-a@rig: sent");
+      expect(human.output).toContain("1/1 delivered");
+      expect(human.exitCode).toBeUndefined();
+    });
   });
 
   it("--raw sends no exactText", async () => {

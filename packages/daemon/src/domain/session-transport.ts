@@ -2880,7 +2880,7 @@ export class SessionTransport {
           ok: false,
           sessionName,
           reason: "staged_mismatch",
-          error: `submitOnly refused: the pane of '${sessionName}' does not show the expected staged text — pressing Enter here could drive something else entirely. Nothing was submitted.`,
+          error: `submitOnly refused: the pane of '${sessionName}' does not show the expected staged text — pressing Enter here could drive something else entirely. This check pressed no key; the text may already have been taken.`,
         };
       }
       this.tmuxAdapter.deliveryGuard?.expectStagedInput(sessionName, expected);
