@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach, onTestFinished } from "vitest";
 import http from "node:http";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -76,6 +76,19 @@ function runningDeps(port: number, clientFactory?: StatusDeps["clientFactory"]):
     },
     clientFactory: clientFactory ?? ((baseUrl) => new DaemonClient(baseUrl)),
   };
+}
+
+/** Runs the input-line watch's own waits (200 ms each) at once; answers how long they add up to. Every other timer is real. */
+function waitsAtOnce(): () => number {
+  let asked = 0;
+  const real = globalThis.setTimeout;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => {
+    if (ms !== 200) return real(fn, ms);
+    asked += ms;
+    return real(fn, 0);
+  }) as unknown as typeof setTimeout);
+  onTestFinished(() => spy.mockRestore());
+  return () => asked;
 }
 
 describe("Send CLI", () => {
@@ -283,6 +296,283 @@ describe("Send CLI", () => {
     const output = logs.join("\n");
     expect(output).toContain("Sent to infra-ui@term-rig");
     expect(output).toContain("Note: sent as exact text, without the From/To envelope, because infra-ui@term-rig is a terminal seat.");
+  });
+
+  it.each([
+    { json: false, missingPrompt: false }, { json: true, missingPrompt: false },
+    { json: false, missingPrompt: true }, { json: true, missingPrompt: true },
+  ])("keeps the send unresolved when the post-submit capture is unusable ($json, $missingPrompt)", async ({ json, missingPrompt }) => {
+    let captures = 0, submits = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") {
+          captures++;
+          return captures === 1 ? { status: 200, data: { content: "❯ make test" } }
+            : missingPrompt ? { status: 200, data: { content: "redrawing" } }
+              : { status: 503, data: { error: "capture unavailable" } };
+        }
+        if (body["submitOnly"]) { submits++; return { status: 200, data: { ok: true } }; }
+        return { status: 200, data: { ok: true, sessionName: "infra-ui@term-rig", verified: true, outcome: "delivered", envelopeOmitted: true } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "infra-ui@term-rig", "make test", "--verify", ...(json ? ["--json"] : []),
+      ]);
+    });
+    expect(submits).toBe(1);
+    if (json) {
+      const result = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+      expect(result).toMatchObject({ verified: false, outcome: "submission-unconfirmed", effectCheck: { state: "staged", remedy: "submit-unconfirmed" } });
+    } else {
+      expect(logs.join("\n")).toContain("submission unconfirmed");
+      expect(logs.join("\n")).not.toContain("staged text left the prompt");
+    }
+    expect(exitCode).toBe(1);
+  });
+
+  it.each([false, true])("reports a lost guarded Enter response as unconfirmed (json: %s)", async json => {
+    let captures = 0, submits = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") { captures++; return { status: 200, data: { content: "❯ make test" } }; }
+        if (body["submitOnly"]) { submits++; throw new Error("Enter response lost"); }
+        return { status: 200, data: { ok: true, sessionName: "infra-ui@term-rig", verified: true, outcome: "delivered", envelopeOmitted: true } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "infra-ui@term-rig", "make test", "--verify", ...(json ? ["--json"] : []),
+      ]);
+    });
+    expect(submits).toBe(1);
+    expect(captures).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      const result = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+      expect(result).toMatchObject({ verified: false, outcome: "submission-unconfirmed", effectCheck: { remedy: "submit-unconfirmed" } });
+    } else expect(logs.join("\n")).toContain("submission unconfirmed");
+  });
+
+  it.each([false, true])("reports a failed guarded Enter after attempted input as unconfirmed (json: %s)", async json => {
+    let submits = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { content: "❯ make test" } };
+        if (body["submitOnly"]) { submits++; return { status: 500, data: { ok: false, reason: "submit_failed", inputPhase: "attempted", error: "submission unconfirmed" } }; }
+        return { status: 200, data: { ok: true, sessionName: "infra-ui@term-rig", verified: true, outcome: "delivered", envelopeOmitted: true } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "infra-ui@term-rig", "make test", "--verify", ...(json ? ["--json"] : []),
+      ]);
+    });
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      const result = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+      expect(result).toMatchObject({ verified: false, outcome: "submission-unconfirmed", effectCheck: { remedy: "submit-unconfirmed" } });
+    } else expect(logs.join("\n")).toContain("submission unconfirmed");
+  });
+
+  it.each([
+    [{ reason: "submit_failed", error: "older daemon" }, "submit-unconfirmed"],
+    [{ reason: "staged_mismatch", sent: false, inputPhase: "not_reached", error: "changed" }, "submit-refused"],
+  ] as const)("classifies guarded Enter failure %j as %s", async (failure, remedy) => {
+    waitsAtOnce();
+    let captures = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { content: ++captures === 1 ? "❯ make test" : "❯ another text" } };
+        if (body["submitOnly"]) return { status: 500, data: { ok: false, ...failure } };
+        return { status: 200, data: { ok: true, sessionName: "infra-ui@term-rig", verified: true, outcome: "delivered", envelopeOmitted: true } };
+      },
+    } as unknown as DaemonClient;
+    const { logs } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "infra-ui@term-rig", "make test", "--verify", "--json",
+      ]);
+    });
+    const result = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+    expect(result.effectCheck.remedy).toBe(remedy);
+    expect(result.outcome).toBe("submission-unconfirmed");
+  });
+
+  it("does not claim the earlier staged text is still unconsumed after a refused Enter", async () => {
+    waitsAtOnce();
+    let captures = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { content: ++captures === 1 ? "❯ make test" : "❯ another text" } };
+        if (body["submitOnly"]) return { status: 409, data: { ok: false, reason: "staged_mismatch", inputPhase: "not_reached", sent: false, error: "changed" } };
+        return { status: 200, data: { ok: true, sessionName: "infra-ui@term-rig", verified: true, outcome: "delivered", envelopeOmitted: true } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "infra-ui@term-rig", "make test", "--verify",
+      ]);
+    });
+    expect(exitCode).toBe(1);
+    expect(logs.join("\n")).toContain("guarded Enter was refused");
+    expect(logs.join("\n")).not.toContain("typed, never submitted");
+  });
+
+  it("reports a fan-out refusal as unconfirmed alongside a successful recipient", async () => {
+    waitsAtOnce();
+    let submits = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/broadcast") return { status: 200, data: {
+          total: 2, sent: 2, failed: 0, results: [
+            { sessionName: "seat-a@rig", ok: true, outcome: "delivered" },
+            { sessionName: "seat-b@rig", ok: true, outcome: "delivered" },
+          ],
+        } };
+        if (path === "/api/transport/capture") return { status: 200, data: {
+          content: body["session"] !== "seat-a@rig" ? "❯ " : submits === 0 ? "❯ make test" : "❯ another text",
+        } };
+        if (body["submitOnly"]) {
+          submits++;
+          return { status: 409, data: { ok: false, reason: "staged_mismatch", inputPhase: "not_reached", sent: false, error: "pane changed" } };
+        }
+        throw new Error("unexpected request");
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "--to", "seat-a@rig,seat-b@rig", "make test", "--verify",
+      ]);
+    });
+    const output = logs.join("\n");
+    expect(output).toContain("seat-a@rig: Delivery: unconfirmed");
+    expect(output).toContain("guarded Enter was refused (pane changed)");
+    expect(output).not.toContain("staged, not consumed");
+    expect(output).toContain("seat-b@rig: sent");
+    expect(output).toContain("1/2 delivered, 1 submission-unconfirmed");
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+  });
+
+  it("reports an unconfirmed post-submit recheck per recipient in fan-out JSON", async () => {
+    let captures = 0, submits = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/broadcast") return { status: 200, data: {
+          total: 1, sent: 1, failed: 0, results: [{ sessionName: "infra-ui@term-rig", ok: true, verified: true, outcome: "delivered" }],
+        } };
+        if (path === "/api/transport/capture") {
+          captures++;
+          return captures === 1 ? { status: 200, data: { content: "❯ make test" } }
+            : { status: 503, data: { error: "capture unavailable" } };
+        }
+        if (body["submitOnly"]) { submits++; return { status: 200, data: { ok: true } }; }
+        throw new Error("unexpected request");
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", "--to", "infra-ui@term-rig", "make test", "--verify", "--json",
+      ]);
+    });
+    const result = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+    expect(submits).toBe(1);
+    expect(result).toMatchObject({ sent: 0, failed: 1, results: [{ ok: false, verified: false, outcome: "submission-unconfirmed" }] });
+    expect(exitCode).toBe(1);
+  });
+
+  // The seat takes the message between the first look and the second Enter, so the daemon refuses that Enter. Frames are
+  // real Claude Code and Codex panes; a message of several lines is a collapsed paste, which the daemon always refuses.
+  describe("a refused second Enter, settled by the input line", () => {
+    const frame = (name: string) => fs.readFileSync(new URL(`../../daemon/test/fixtures/input-box/${name}`, import.meta.url), "utf8");
+    const envelope = frame("texts/envelope.txt").trimEnd(), short = frame("texts/short.txt").trimEnd();
+    const mismatch = { status: 409, data: { ok: false, sessionName: "seat-a@rig", reason: "staged_mismatch", error: "submitOnly refused: no staged text" } };
+    /** `looks`: what each capture shows in turn; the last one stays. */
+    async function verifiedSend(text: string, looks: string[], args: string[] = [], refusal: { status: number; data: Record<string, unknown> } = mismatch) {
+      let captures = 0, submits = 0, texts = 0;
+      const waited = waitsAtOnce();
+      const client = {
+        post: async (path: string, body: Record<string, unknown>) => {
+          if (path === "/api/transport/capture") return { status: 200, data: { content: looks[Math.min(captures++, looks.length - 1)] } };
+          if (body["submitOnly"]) { submits++; return refusal; }
+          texts++;
+          if (path === "/api/transport/broadcast") return { status: 200, data: { total: 1, sent: 1, failed: 0, results: [{ sessionName: "seat-a@rig", ok: true, verified: false, outcome: "rendered-unconfirmed" }] } };
+          return { status: 200, data: { ok: true, sent: true, sessionName: "seat-a@rig", verified: false, outcome: "rendered-unconfirmed" } };
+        },
+      } as unknown as DaemonClient;
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync(["node", "rig", "send", ...(args.includes("--to") ? [] : ["seat-a@rig"]), ...args, text, "--raw", "--verify"]);
+      });
+      expect(submits).toBe(1);
+      expect(texts).toBe(1); // never typed twice
+      const output = logs.join("\n");
+      return { output, exitCode, waited: waited(), json: output.startsWith("{") ? JSON.parse(output) as Record<string, unknown> : null };
+    }
+
+    it.each([
+      ["Claude, a collapsed paste", envelope, "claude-code-2.1.296/staged-envelope-collapsed.J.txt", "claude-code-2.1.296/after-enter-0.4s.J.txt"],
+      ["Claude, one line", short, "claude-code-2.1.296/staged-short.J.txt", "claude-code-2.1.296/after-enter-0.4s.J.txt"],
+      ["Codex, one line", short, "codex-0.160.0/staged-short.J.txt", "codex-0.160.0/after-enter-0.4s.J.txt"],
+    ])("%s taken at once is delivered, never called not submitted", async (_name, text, staged, taken) => {
+      const json = await verifiedSend(text, [frame(staged), frame(taken)], ["--json"]);
+      expect(json.json).toMatchObject({ sent: true, verified: true, outcome: "delivered", effectCheck: { checked: true, state: "taken" } });
+      expect(json.exitCode).toBeUndefined();
+      const human = await verifiedSend(text, [frame(staged), frame(taken)]);
+      expect(human.output).toContain("Verified: yes");
+      expect(human.output).toContain("the seat took it");
+      expect(human.output).not.toMatch(/not consumed|never submitted|nothing was submitted|refused/i);
+      expect(human.exitCode).toBeUndefined();
+    });
+
+    it("keeps looking while the seat is still taking it", async () => {
+      const staged = frame("claude-code-2.1.296/staged-envelope-collapsed.J.txt"), taken = frame("claude-code-2.1.296/after-enter-0.4s.J.txt");
+      const r = await verifiedSend(envelope, [staged, staged, "redrawing", staged, taken], ["--json"]);
+      expect(r.json).toMatchObject({ verified: true, outcome: "delivered", effectCheck: { state: "taken" } });
+      expect(r.waited).toBeLessThan(1_000); // no longer than it takes
+      // a slow seat: more than four seconds of the first look's text, then taken
+      const slow = await verifiedSend(envelope, [...Array(23).fill(staged), taken], ["--json"]);
+      expect(slow.waited).toBeGreaterThan(4_000);
+      expect(slow.json).toMatchObject({ verified: true, outcome: "delivered" });
+    });
+
+    it.each([["a collapsed paste", envelope, "staged-envelope-collapsed"], ["one line", short, "staged-short"]])("%s still standing in the input line is still reported as not consumed", async (_name, text, staged) => {
+      const looks = [frame(`claude-code-2.1.296/${staged}.J.txt`)];
+      const json = await verifiedSend(text, looks, ["--json"]);
+      expect(json.json).toMatchObject({ verified: false, outcome: "staged-not-consumed", effectCheck: { state: "staged", remedy: "submit-refused-still-staged" } });
+      expect(json.exitCode).toBe(1);
+      const human = await verifiedSend(text, looks);
+      expect(human.output).toContain("STILL at the prompt");
+      expect(human.output).not.toMatch(/may already have been taken|does not show/); // never both at once
+      expect(human.waited).toBeGreaterThanOrEqual(4_500);
+      expect(human.waited).toBeLessThanOrEqual(5_500);
+      expect(human.output).toContain("rig capture seat-a@rig");
+      expect(human.exitCode).toBe(1);
+    });
+
+    it.each([["a permission prompt", "Do you want to proceed?\n❯ 1. Yes\n  2. No"], ["another text", "❯ a person's own draft"], ["no prompt at all", "redrawing"]])("%s in its place can't settle it: unconfirmed, look at the seat", async (_name, pane) => {
+      const r = await verifiedSend(short, [frame("claude-code-2.1.296/staged-short.J.txt"), pane]);
+      expect(r.output).toContain("Delivery: unconfirmed");
+      expect(r.output).toContain("rig capture seat-a@rig");
+      expect(r.output).not.toMatch(/not consumed|never submitted/i);
+      expect(r.exitCode).toBe(1);
+    });
+
+    it("a refusal for any other reason is not settled by an empty input line", async () => {
+      const r = await verifiedSend(short, [frame("claude-code-2.1.296/staged-short.J.txt"), "❯ "], ["--json"], { status: 409, data: { ok: false, sent: false, reason: "typing_guard_enabled", error: "Typing guard prevents submit-only; no Enter was sent." } });
+      expect(r.json).toMatchObject({ verified: false, outcome: "submission-unconfirmed", effectCheck: { remedy: "submit-refused" } });
+      expect(r.exitCode).toBe(1);
+    });
+
+    it("fan-out counts a taken message as delivered", async () => {
+      const looks = [frame("claude-code-2.1.296/staged-short.J.txt"), frame("claude-code-2.1.296/after-enter-0.4s.J.txt")];
+      const json = await verifiedSend(short, looks, ["--to", "seat-a@rig", "--json"]);
+      expect(json.json).toMatchObject({ sent: 1, failed: 0, results: [{ ok: true, verified: true, outcome: "delivered" }] });
+      const human = await verifiedSend(short, looks, ["--to", "seat-a@rig"]);
+      expect(human.output).toContain("seat-a@rig: sent");
+      expect(human.output).toContain("1/1 delivered");
+      expect(human.exitCode).toBeUndefined();
+    });
   });
 
   it("--raw sends no exactText", async () => {
